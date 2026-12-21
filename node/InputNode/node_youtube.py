@@ -5,6 +5,7 @@ import subprocess
 import threading
 import shutil
 import queue
+import math
 
 import cv2
 import numpy as np
@@ -363,7 +364,7 @@ class FactoryNode:
                     tag=node.tag_node_input02_value_name,
                     label="Interval(ms)",
                     width=node.small_window_w - 110,
-                    default_value=33,
+                    default_value=16,
                     min_value=node._min_val,
                     max_value=node._max_val,
                     callback=None,
@@ -457,9 +458,11 @@ class YoutubeNode(Node):
         # Frames are read by a background thread: cap.read() blocks on the
         # network and update() runs with the DearPyGui lock held, so reading
         # there freezes the interface whenever the stream stalls.
-        self._frame_interval = 0.033
+        self._frame_interval = 0.016
         self._frame_lock = threading.Lock()
         self._pending_frame = None
+        self._last_frame = None
+        self._frame_timestamp = None
         self._reader_stop = None
         self._reader_thread = None
 
@@ -485,7 +488,7 @@ class YoutubeNode(Node):
         self._reader_thread.start()
 
     def _reader_loop(self, cap, stop_event):
-        """Background thread: reads one frame per interval, keeps the latest.
+        """Read at source speed and publish the latest frame without blocking.
 
         The thread owns ``cap`` and is the only one to release it: releasing
         a capture from another thread while read() is in progress crashes
@@ -493,8 +496,20 @@ class YoutubeNode(Node):
         """
         failures = 0
         try:
+            try:
+                fps = float(cap.get(cv2.CAP_PROP_FPS))
+            except (AttributeError, TypeError, ValueError, cv2.error):
+                fps = 0.0
+            if not math.isfinite(fps) or not 1 <= fps <= 240:
+                print("⚠️ Cadence vidéo indisponible : utilisation de 30 i/s")
+                fps = 30.0
+            source_interval = 1.0 / fps
+            next_read = time.monotonic()
+            next_publish = next_read
+            frame_index = 0
             while not stop_event.is_set():
-                started = time.monotonic()
+                if stop_event.wait(max(0.0, next_read - time.monotonic())):
+                    break
                 try:
                     ret, frame = cap.read()
                 except Exception as e:
@@ -504,19 +519,26 @@ class YoutubeNode(Node):
                     break
 
                 if ret and frame is not None:
-                    with self._frame_lock:
-                        self._pending_frame = frame
+                    frame_index += 1
+                    now = time.monotonic()
+                    if now >= next_publish:
+                        with self._frame_lock:
+                            if not stop_event.is_set():
+                                self._pending_frame = (frame, frame_index, frame_index / fps)
+                        next_publish = max(
+                            next_publish + self._frame_interval,
+                            now,
+                        )
                     failures = 0
-                    min_delay = 0.001
+                    next_read += source_interval
+                    if next_read < now - source_interval:
+                        next_read = now + source_interval
                 else:
                     failures += 1
                     if failures > 150:
                         print("⚠️ Avertissement: Stream pourrait être terminé ou avoir un problème")
                         failures = 0
-                    min_delay = 0.01
-
-                elapsed = time.monotonic() - started
-                stop_event.wait(max(min_delay, self._frame_interval - elapsed))
+                    next_read = time.monotonic() + 0.01
         finally:
             cap.release()
 
@@ -534,6 +556,8 @@ class YoutubeNode(Node):
             cap.release()
         with self._frame_lock:
             self._pending_frame = None
+            self._last_frame = None
+            self._frame_timestamp = None
 
     def _toggle_audio(self, sender, data, user_data=None):
         """Toggle audio extraction on/off."""
@@ -782,25 +806,21 @@ class YoutubeNode(Node):
         tag_node_name = f"{node_id}:{self.node_tag}"
         output_value01_tag = f"{tag_node_name}:{self.TYPE_IMAGE}:Output01Value"
 
-        self.current_time = time.time()
-
-        if not hasattr(self, "_last_frame_time"):
-            self._last_frame_time = 0
-        
         try:
             slider_tag = f"{tag_node_name}:{self.TYPE_INT}:Input02Value"
             self._frame_interval = max(1, dpg_get_value(slider_tag)) / 1000
         except (ValueError, KeyError, AttributeError, TypeError):
-            self._frame_interval = 0.033
+            self._frame_interval = 0.016
 
         with self._frame_lock:
-            frame = self._pending_frame
+            pending = self._pending_frame
             self._pending_frame = None
 
-        if frame is not None and self.is_streaming:
+        if pending is not None and self.is_streaming:
+            frame, frame_index, frame_timestamp = pending
             self._last_frame = frame
-            self._frame_count += 1
-            self._last_frame_time = self.current_time
+            self._frame_count = frame_index
+            self._frame_timestamp = frame_timestamp
             try:
                 texture = self.convert_cv_to_dpg(frame, self.small_window_w, self.small_window_h)
                 dpg_set_value(output_value01_tag, texture)
@@ -815,11 +835,8 @@ class YoutubeNode(Node):
             except queue.Empty:
                 pass
 
-        # Calculate timestamp based on frame count and interval
-        # Use frame_interval as the effective "1/fps" value
         current_frame = self._frame_count
-        effective_fps = 1.0 / self._frame_interval if self._frame_interval > 0 else 30.0
-        frame_timestamp = current_frame / effective_fps if current_frame > 0 else None
+        frame_timestamp = self._frame_timestamp
         pts_ms = frame_timestamp * 1000.0 if frame_timestamp is not None else None
 
         # Inject pts_ms into audio dict for A/V sync alignment

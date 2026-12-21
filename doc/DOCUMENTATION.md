@@ -397,6 +397,14 @@ class FactoryNode:
 | **Int Value** | `_node_int_value.py` | Sortie d'un entier |
 | **Float Value** | `_node_float_value.py` | Sortie d'un flottant |
 
+Le node YouTube lit à la cadence déclarée par la source. Le réglage
+`Interval(ms)` limite la fréquence de sortie, sans modifier la vitesse de
+lecture ; sa valeur par défaut est 16 ms pour les nouveaux nodes. Les images
+intermédiaires peuvent être ignorées si le pipeline est
+trop lent. Si la cadence source est indisponible, le node utilise 30 i/s et
+affiche un avertissement. La fluidité dépend également du réseau, du décodage
+et de la capacité de traitement et d'affichage du pipeline.
+
 ### 6.2 ProcessNode — Traitement d'image
 
 | Nœud | Fichier | Description |
